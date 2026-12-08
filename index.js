@@ -67,9 +67,48 @@ const isBoardObject = (obj) => {
 
 const asList = (data) => (Array.isArray(data) ? data : [data]);
 
+// --- КТО ПОДКЛЮЧИЛСЯ ---
+// Клиент присылает токен входа (handshake auth.token). При входе в комнату
+// спрашиваем бэкенд, кто это и ведёт ли он урок (can_manage). Команды учителя
+// и управление доской принимаем только от can_manage: признак из браузера
+// подделывается из консоли, ответ бэкенда — нет.
+// API_URL: прод — по умолчанию; локально — в .env (npm run dev)
+const API_URL = (process.env.API_URL || 'https://api.easyspeak.kz/api/v1').replace(/\/+$/, '');
+const ROLE_TIMEOUT = 5000;
+
+if (typeof fetch !== 'function') {
+  console.error('[Socket] Нужен Node.js 18+ (fetch): команды учителя будут отклоняться');
+}
+
+const fetchRole = async (token, roomId) => {
+  const uuid = String(roomId || '').replace(/^room_/, '');
+  if (!token || typeof token !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(uuid)) return null;
+  if (typeof fetch !== 'function') return null;
+
+  try {
+    const res = await fetch(`${API_URL}/conferences/socket_role/${uuid}`, {
+      // Язык обязателен: без него fetch шлёт «*», и бэкенд падает на setLocale
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Accept-Language': 'ru' },
+      signal: AbortSignal.timeout(ROLE_TIMEOUT),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return { userId: data.user_id, canManage: data.can_manage === true };
+  } catch (e) {
+    console.error('[Socket] Role check failed:', e.message);
+    return null;
+  }
+};
+
+// Ведёт ли урок. Пока проверка идёт — ждём её (учитель мог нажать сразу после входа)
+const canManage = async (socket) => {
+  if (!socket.room_id || !socket.role_ready) return false;
+  const role = await socket.role_ready;
+  return Boolean(role && role.canManage);
+};
+
 // Менять доску может учитель (board_admin) или любой, если учитель разрешил.
-// Флаг board_admin клиент сообщает сам (board:role) — сокет-сервер не знает
-// ролей; это защищает от случайных правок, а не от подделки запроса
+// board_admin ставится только тем, кого бэкенд подтвердил как ведущего урок
 const canEditBoard = (socket) => {
   if (!socket.room_id) return false;
   if (socket.board_admin) return true;
@@ -103,6 +142,8 @@ io.on('connection', (socket) => {
       socket.peer_id = peerId;
       socket.room_id = roomId;
       socket.user_id = userId;
+      // Проверка роли — в фоне, вход в комнату не задерживаем
+      socket.role_ready = fetchRole(socket.handshake.auth && socket.handshake.auth.token, roomId);
       userSockets.set(userKey, socket.id);
       peerSockets.set(peerId, socket.id);
 
@@ -209,9 +250,11 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Кто я на доске: учитель (может рисовать всегда и управлять доступом)
-  socket.on('board:role', (data) => {
-    socket.board_admin = Boolean(data && data.canManage);
+  // Кто я на доске: учитель (может рисовать всегда и управлять доступом).
+  // Клиент сообщает, что хочет управлять, — разрешаем, если бэкенд подтвердил
+  socket.on('board:role', async (data) => {
+    const wants = Boolean(data && data.canManage);
+    socket.board_admin = wants && (await canManage(socket));
   });
 
   // Учитель открывает доску у учеников. Каждый отвечает: открыл / занят
@@ -357,13 +400,20 @@ io.on('connection', (socket) => {
     callback({ joined: Boolean(socket.room_id), messages: board ? board.messages : [] });
   });
 
-  socket.on('open_material', (data) => {
-    if (socket.room_id) socket.broadcast.to(socket.room_id).emit('open_material', data);
-  });
+  // Команды учителя ученикам: открыть материал, задание, тест.
+  // Только от того, кто ведёт урок (иначе ученик из консоли открыл бы их всем)
+  const teacherCommand = (event) => {
+    socket.on(event, async (data) => {
+      if (!(await canManage(socket))) return;
+      socket.broadcast.to(socket.room_id).emit(event, data);
+    });
+  };
 
-  socket.on('open_task', (data) => {
-    if (socket.room_id) socket.broadcast.to(socket.room_id).emit('open_task', data);
-  });
+  teacherCommand('open_material');
+  teacherCommand('open_task');
+  teacherCommand('start_test');
+
+  // Ниже — сообщения учеников учителю (начал / закрыл / выполнил задание)
 
   socket.on('close_task', (data) => {
     if (socket.room_id) socket.broadcast.to(socket.room_id).emit('close_task', data);
@@ -375,10 +425,6 @@ io.on('connection', (socket) => {
 
   socket.on('complete_task', (data) => {
     if (socket.room_id) socket.broadcast.to(socket.room_id).emit('complete_task', data);
-  });
-
-  socket.on('start_test', () => {
-    if (socket.room_id) socket.broadcast.to(socket.room_id).emit('start_test');
   });
 
   // --- ОТКЛЮЧЕНИЕ ---
