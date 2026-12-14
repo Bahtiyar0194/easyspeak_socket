@@ -1,3 +1,15 @@
+const fs = require('fs');
+const path = require('path');
+
+// .env рядом с index.js — при любом запуске (npm start, npm run dev, node index.js).
+// Нет файла (прод) — ничего не меняется. Уже заданные переменные окружения не перезаписываем
+try {
+  fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).forEach((line) => {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  });
+} catch (e) {}
+
 const { PeerServer } = require('peer');
 const { Server } = require("socket.io");
 
@@ -247,7 +259,24 @@ io.on('connection', (socket) => {
       joined: Boolean(socket.room_id),
       objects: board ? [...board.objects.values()] : [],
       learnersCanEdit: Boolean(board && board.learnersCanEdit),
+      view: (board && board.view) || null,
     });
+  });
+
+  // Что видит учитель: прямоугольник доски { x, y, w, h } в её координатах.
+  // Ученики в режиме «Следить за учителем» вписывают его в свой экран
+  // (телефон видит ту же область, что и компьютер учителя). Последний вид
+  // храним — опоздавший сразу смотрит туда же
+  socket.on('board:view', async (data) => {
+    if (!data || typeof data !== 'object') return;
+    const view = {
+      x: Number(data.x), y: Number(data.y), w: Number(data.w), h: Number(data.h),
+    };
+    const valid = Object.values(view).every(Number.isFinite) && view.w > 0 && view.h > 0
+      && view.w < 1e6 && view.h < 1e6 && Math.abs(view.x) < 1e7 && Math.abs(view.y) < 1e7;
+    if (!valid || !(await canManage(socket))) return;
+    getBoard(socket.room_id).view = view;
+    socket.broadcast.to(socket.room_id).emit('board:view', view);
   });
 
   // Кто я на доске: учитель (может рисовать всегда и управлять доступом).
